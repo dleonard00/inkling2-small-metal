@@ -1,0 +1,12 @@
+[project]
+name = "inkling2-small-metal"
+version = "0.1.0"
+description = "Bare-Metal Metal 4.1 + NAX + Block-8 DSpark Inference Engine for Inkling-2-Small on Apple M5 Ultra"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi",
+    "uvicorn[standard]",
+    "transformers",
+    "tokenizers",
+    "jinja2",
+]
