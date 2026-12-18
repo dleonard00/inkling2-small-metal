@@ -22,7 +22,8 @@ int main(int argc, char** argv) {
     std::string model_dir = env_model ? std::string(env_model)
         : (std::string(std::getenv("HOME") ? std::getenv("HOME") : ".") + "/models/thinkingmachines/Inkling-2-Small");
     std::string metallib  = "build/inkling2_small.metallib";
-    bool run_parity = false, run_bench = false, run_prefill = false, run_c4 = false, run_profile = false, run_sweep = false;
+    bool run_parity = false, run_bench = false, run_prefill = false, run_c4 = false, run_profile = false, run_sweep = false, run_sweep_r3 = false, run_sweep_w2 = false;
+    std::string dump_in_ids, dump_out_logits;
     int draft_k = 7;
     int use_q4 = 1;
     int use_q4_layers = 1;
@@ -37,12 +38,15 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(argv[i], "--c4")) run_c4 = true;
         else if (!std::strcmp(argv[i], "--profile")) run_profile = true;
         else if (!std::strcmp(argv[i], "--sweep-k")) run_sweep = true;
+        else if (!std::strcmp(argv[i], "--sweep-r3")) run_sweep_r3 = true;
+        else if (!std::strcmp(argv[i], "--sweep-w2")) run_sweep_w2 = true;
+        else if (!std::strcmp(argv[i], "--dump-logits") && i + 2 < argc) { dump_in_ids = argv[++i]; dump_out_logits = argv[++i]; }
         else if (!std::strcmp(argv[i], "--draft-k") && i + 1 < argc) draft_k = std::atoi(argv[++i]);
         else if (!std::strcmp(argv[i], "--bf16-head")) use_q4 = 0;
         else if (!std::strcmp(argv[i], "--bf16-dspark")) use_q4_layers = 0;
         else if (!std::strcmp(argv[i], "--tokens") && i + 1 < argc) max_tokens = std::atoi(argv[++i]);
     }
-    if (!run_parity && !run_bench && !run_prefill && !run_c4 && !run_profile && !run_sweep) {
+    if (!run_parity && !run_bench && !run_prefill && !run_c4 && !run_profile && !run_sweep && !run_sweep_r3 && !run_sweep_w2 && dump_in_ids.empty()) {
         run_parity = true;
         run_bench = true;
     }
@@ -265,6 +269,209 @@ int main(int argc, char** argv) {
                        eng.stats.dspark_obs_ms / std::max<uint64_t>(1, eng.stats.spec_cycles));
             }
         }
+    }
+
+    // 6. R3 in-process A/B sweep (Tree BR/pen/B + c4_max_m)
+    if (run_sweep_r3) {
+        const std::vector<uint32_t> code_prompt = {
+            200002, 200004, 34182, 279, 154554, 150628, 25, 220, 15, 200010, 200000, 200004,
+            3711, 149878, 152743, 150131, 196997, 31417, 62, 97534, 7, 97534, 8, 63,
+            149890, 159490, 82, 150053, 125617, 164999, 11, 149899, 150227, 167623, 82, 11,
+            149878, 156469, 1485, 149880, 150396, 193509, 152408, 13, 151737, 150130, 13, 200010
+        };
+        printf("\n=== R3 TREE SWEEP (c1 T=0, %d tok) ===\n", max_tokens);
+        struct Cfg { int br; int maxb; float pen; };
+        const Cfg cfgs[] = {
+            {0, 8, 0.8f},
+            {2, 8, 0.4f},
+            {2, 8, 0.8f},
+            {2, 8, 1.2f},
+            {2, 8, 1.8f},
+            {2, 12, 0.8f},
+            {2, 16, 0.8f},
+            {3, 12, 0.8f},
+        };
+        for (const auto& c : cfgs) {
+            eng.max_tree_br = c.br;
+            eng.max_tree_b = c.maxb;
+            eng.tree_moe_penalty_ms = c.pen;
+            eng.reset_slot(0);
+            eng.stats.reset();
+            uint32_t tok = eng.prefill(0, code_prompt.data(), (uint32_t)code_prompt.size(), 0.0f, 1.0f, 0, true);
+            int n_gen = 1;
+            eng.stats.reset();
+            auto td0 = std::chrono::steady_clock::now();
+            while (n_gen < max_tokens && tok != 200006) {
+                auto em = eng.decode_step_dspark(0, tok, 0.0f, 1.0f, 0);
+                for (uint32_t t : em) {
+                    n_gen++; tok = t;
+                    if (t == 200006 || n_gen >= max_tokens) break;
+                }
+            }
+            double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - td0).count();
+            double acc = eng.stats.draft_proposed > 0 ? 100.0 * eng.stats.draft_accepted / eng.stats.draft_proposed : 0.0;
+            double me = eng.stats.spec_cycles > 0 ? (double)eng.stats.tokens_emitted / eng.stats.spec_cycles : 0.0;
+            printf("  [BR=%d B=%2d pen=%.1f] %.2f tok/s | acc=%.1f%% emit=%.2f | ver=%.2fms prop=%.2fms obs=%.2fms\n",
+                   c.br, c.maxb, c.pen, (n_gen - 1) / dt, acc, me,
+                   eng.stats.total_ms / std::max<uint64_t>(1, eng.stats.spec_cycles),
+                   eng.stats.dspark_prop_ms / std::max<uint64_t>(1, eng.stats.spec_cycles),
+                   eng.stats.dspark_obs_ms / std::max<uint64_t>(1, eng.stats.spec_cycles));
+        }
+
+        printf("\n=== R3 C4 MAX_M SWEEP (c4 T=0, 256 tok) ===\n");
+        for (int cm : {16, 20, 24, 28, 32}) {
+            eng.c4_max_m = cm;
+            uint32_t slots[4] = {0, 1, 2, 3};
+            uint32_t toks[4] = {};
+            float temps[4] = {0, 0, 0, 0}, topp[4] = {1, 1, 1, 1};
+            int topk[4] = {0, 0, 0, 0};
+            for (uint32_t s = 0; s < 4; ++s) {
+                eng.reset_slot(s);
+                uint32_t plen = (uint32_t)code_prompt.size() - s * 4u;
+                toks[s] = eng.prefill(s, code_prompt.data(), plen, 0.0f, 1.0f, 0, true);
+            }
+            eng.stats.reset();
+            auto td0 = std::chrono::steady_clock::now();
+            uint32_t total_gen = 0;
+            while (total_gen < 256u) {
+                uint32_t em[4][8] = {};
+                uint32_t cnt[4] = {};
+                eng.decode_step_dspark_batch(slots, toks, 4, temps, topp, topk, em, cnt);
+                for (uint32_t s = 0; s < 4; ++s) {
+                    for (uint32_t j = 0; j < cnt[s]; ++j) toks[s] = em[s][j];
+                    total_gen += cnt[s];
+                }
+            }
+            double td = std::chrono::duration<double>(std::chrono::steady_clock::now() - td0).count();
+            double acc = eng.stats.draft_proposed > 0 ? 100.0 * eng.stats.draft_accepted / eng.stats.draft_proposed : 0.0;
+            printf("  [c4_max_m=%2d] %.2f agg tok/s (%.2f/stream) | acc=%.1f%% ver=%.2fms prop=%.2fms\n",
+                   cm, total_gen / td, (total_gen / 4.0) / td, acc,
+                   eng.stats.total_ms / std::max<uint64_t>(1, eng.stats.spec_cycles),
+                   eng.stats.dspark_prop_ms / std::max<uint64_t>(1, eng.stats.spec_cycles));
+        }
+    }
+
+    // 7. Wave 2 controlled A/B ablation sweep (single load: fusions, SB NAX, grp4, P-core spin_ms)
+    if (run_sweep_w2) {
+        const std::vector<uint32_t> code_prompt = {
+            200002, 200004, 34182, 279, 154554, 150628, 25, 220, 15, 200010, 200000, 200004,
+            3711, 149878, 152743, 150131, 196997, 31417, 62, 97534, 7, 97534, 8, 63,
+            149890, 159490, 82, 150053, 125617, 164999, 11, 149899, 150227, 167623, 82, 11,
+            149878, 156469, 1485, 149880, 150396, 193509, 152408, 13, 151737, 150130, 13, 200010
+        };
+        auto bench_c1 = [&](const char* label) {
+            eng.reset_slot(0);
+            eng.stats.reset();
+            uint32_t tok = eng.prefill(0, code_prompt.data(), (uint32_t)code_prompt.size(), 0.0f, 1.0f, 0, true);
+            int n_gen = 1;
+            eng.stats.reset();
+            auto td0 = std::chrono::steady_clock::now();
+            while (n_gen < max_tokens && tok != 200006) {
+                auto em = eng.decode_step_dspark(0, tok, 0.0f, 1.0f, 0);
+                for (uint32_t t : em) {
+                    n_gen++; tok = t;
+                    if (t == 200006 || n_gen >= max_tokens) break;
+                }
+            }
+            double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - td0).count();
+            double acc = eng.stats.draft_proposed > 0 ? 100.0 * eng.stats.draft_accepted / eng.stats.draft_proposed : 0.0;
+            double me = eng.stats.spec_cycles > 0 ? (double)eng.stats.tokens_emitted / eng.stats.spec_cycles : 0.0;
+            printf("  [c1 %-22s] %.2f tok/s | acc=%.1f%% emit=%.2f | ver=%.2fms prop=%.2fms\n",
+                   label, (n_gen - 1) / dt, acc, me,
+                   eng.stats.total_ms / std::max<uint64_t>(1, eng.stats.spec_cycles),
+                   eng.stats.dspark_prop_ms / std::max<uint64_t>(1, eng.stats.spec_cycles));
+        };
+        auto bench_c4 = [&](const char* label) {
+            uint32_t slots[4] = {0, 1, 2, 3}, toks[4] = {};
+            float temps[4] = {0,0,0,0}, topp[4] = {1,1,1,1}; int topk[4] = {0,0,0,0};
+            for (uint32_t s = 0; s < 4; ++s) {
+                eng.reset_slot(s);
+                toks[s] = eng.prefill(s, code_prompt.data(), (uint32_t)code_prompt.size() - s * 4u, 0.0f, 1.0f, 0, true);
+            }
+            eng.stats.reset();
+            auto td0 = std::chrono::steady_clock::now();
+            uint32_t total_gen = 0;
+            while (total_gen < 256u) {
+                uint32_t em[4][8] = {}, cnt[4] = {};
+                eng.decode_step_dspark_batch(slots, toks, 4, temps, topp, topk, em, cnt);
+                for (uint32_t s = 0; s < 4; ++s) {
+                    for (uint32_t j = 0; j < cnt[s]; ++j) toks[s] = em[s][j];
+                    total_gen += cnt[s];
+                }
+            }
+            double td = std::chrono::duration<double>(std::chrono::steady_clock::now() - td0).count();
+            printf("  [c4 %-22s] %.2f agg tok/s (%.2f/stream) | ver=%.2fms prop=%.2fms\n",
+                   label, total_gen / td, (total_gen / 4.0) / td,
+                   eng.stats.total_ms / std::max<uint64_t>(1, eng.stats.spec_cycles),
+                   eng.stats.dspark_prop_ms / std::max<uint64_t>(1, eng.stats.spec_cycles));
+        };
+
+        printf("\n=== WAVE 2 CONTROLLED A/B ABLATION ===\n");
+        eng.use_fuse_conv_qkv = false; eng.use_fuse_o_sconv = false; eng.use_dsp_sb = false; eng.use_grp4 = false;
+        mm_set_spin_ms(0);
+        bench_c1("base(all_off)");
+        eng.use_fuse_conv_qkv = true;
+        bench_c1("+fuse_conv_qkv");
+        eng.use_fuse_o_sconv = true;
+        bench_c1("+fuse_o_sconv");
+        eng.use_dsp_sb = true;
+        bench_c1("+dsp_sb");
+        eng.use_grp4 = true;
+        bench_c1("+grp4");
+        eng.use_grp4 = false;
+        for (int sm : {5, 10, 15}) {
+            mm_set_spin_ms(sm);
+            char lbl[32]; snprintf(lbl, sizeof(lbl), "+spin_%dms", sm);
+            bench_c1(lbl);
+        }
+        mm_set_spin_ms(0);
+        eng.use_grp4 = false; bench_c4("grp8(base)");
+        eng.use_grp4 = true;  bench_c4("grp4");
+        eng.use_grp4 = false;
+
+        printf("\n=== WAVE 2 PREFILL 4K A/B ===\n");
+        std::vector<uint32_t> p4k(4096);
+        for (uint32_t i = 0; i < 4096; ++i) p4k[i] = 1000u + (i * 37u) % 50000u;
+        for (int fcomb : {0, 1}) {
+            for (int sb : {0, 1}) {
+                eng.use_fuse_comb_prefill = (fcomb != 0);
+                eng.use_nax64_sb = (sb != 0);
+                eng.reset_slot(0);
+                auto tp0 = std::chrono::steady_clock::now();
+                (void)eng.prefill(0, p4k.data(), 4096, 0.0f, 1.0f, 0, true);
+                double tp = std::chrono::duration<double>(std::chrono::steady_clock::now() - tp0).count();
+                uint32_t p4ids[5]; float p4vals[5]; eng.get_top5(0, p4ids, p4vals);
+                printf("  [4K fcomb=%d nax64_sb=%d] %.3fs = %.1f tok/s | top1=(%u,%.2f)\n",
+                       fcomb, sb, tp, 4096.0 / tp, p4ids[0], p4vals[0]);
+            }
+        }
+    }
+
+    if (!dump_in_ids.empty()) {
+        FILE* fi = std::fopen(dump_in_ids.c_str(), "rb");
+        FILE* fo = std::fopen(dump_out_logits.c_str(), "wb");
+        if (!fi || !fo) { fprintf(stderr, "Failed to open dump files\n"); return 1; }
+        uint32_t n_prompts = 0;
+        std::fread(&n_prompts, 4, 1, fi);
+        for (uint32_t pi = 0; pi < n_prompts; ++pi) {
+            uint32_t plen = 0;
+            std::fread(&plen, 4, 1, fi);
+            std::vector<uint32_t> ids(plen);
+            std::fread(ids.data(), 4, plen, fi);
+            eng.reset_slot(0);
+            for (uint32_t off = 0; off < plen; off += 32u) {
+                uint32_t cnt = std::min<uint32_t>(32u, plen - off);
+                std::vector<uint32_t> pos(cnt), sl(cnt, 0u);
+                for (uint32_t j = 0; j < cnt; ++j) pos[j] = off + j;
+                eng.forward_batch(ids.data() + off, pos.data(), sl.data(), cnt, 1u, cnt, 0u,
+                                  cnt >= 16u, off, false, false, 2u);
+                eng.slot_pos[0] = off + cnt;
+                std::fwrite(eng.logits_buf.cpu_ptr, sizeof(float), (size_t)cnt * ink2::VOCAB, fo);
+            }
+            printf("[dump-logits] prompt %u (%u tok) dumped\n", pi, plen);
+        }
+        std::fclose(fi);
+        std::fclose(fo);
     }
 
     return 0;

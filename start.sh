@@ -18,6 +18,7 @@ MODEL_ID="${MODEL_ID:-${INK2_MODEL_ID:-Inkling-2-Small}}"
 DRAFT_K="${DRAFT_K:-${INK2_DRAFT_K:-7}}"
 NO_DSPARK="${INK2_NO_DSPARK:-0}"
 BF16_HEAD="${INK2_BF16_HEAD:-0}"
+USE_PYTHON="${INK2_USE_PYTHON:-0}"
 PYTHON_BIN="${INK2_PYTHON:-${DIR}/.venv/bin/python}"
 
 usage() {
@@ -69,6 +70,7 @@ while [[ $# -gt 0 ]]; do
     --draft-k) DRAFT_K="$2"; shift 2 ;;
     --no-dspark) NO_DSPARK=1; shift ;;
     --bf16-head) BF16_HEAD=1; shift ;;
+    --python) USE_PYTHON=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
   esac
@@ -93,19 +95,31 @@ cmd_start() {
     echo "Creating .venv with uv..."
     (cd "$DIR" && uv sync)
   fi
-  if [[ ! -f "$DIR/build/libinkling2_small_metal.dylib" || ! -f "$DIR/build/inkling2_small.metallib" ]]; then
-    (cd "$DIR" && make -j8)
+  if [[ ! -f "$DIR/build/inkling2-http" || ! -f "$DIR/build/libinkling2_small_metal.dylib" || ! -f "$DIR/build/inkling2_small.metallib" ]]; then
+    (cd "$DIR" && make -j4)
   fi
   extra_args=()
   [[ "$NO_DSPARK" == "1" ]] && extra_args+=(--no-dspark)
   [[ "$BF16_HEAD" == "1" ]] && extra_args+=(--bf16-head)
-  nohup "$PYTHON_BIN" "$DIR/server.py" \
-    --host "$HOST" --port "$PORT" \
-    --model-dir "$MODEL_DIR" \
-    --model-id "$MODEL_ID" \
-    --draft-k "$DRAFT_K" \
-    ${extra_args[@]+"${extra_args[@]}"} \
-    </dev/null >>"$LOG_FILE" 2>&1 &
+  if [[ "$USE_PYTHON" == "1" ]]; then
+    nohup "$PYTHON_BIN" "$DIR/server.py" \
+      --host "$HOST" --port "$PORT" \
+      --model-dir "$MODEL_DIR" \
+      --model-id "$MODEL_ID" \
+      --draft-k "$DRAFT_K" \
+      ${extra_args[@]+"${extra_args[@]}"} \
+      </dev/null >>"$LOG_FILE" 2>&1 &
+  else
+    nohup "$DIR/build/inkling2-http" \
+      --host "$HOST" --port "$PORT" \
+      --model-dir "$MODEL_DIR" \
+      --model-id "$MODEL_ID" \
+      --draft-k "$DRAFT_K" \
+      --repo-dir "$DIR" \
+      --python "$PYTHON_BIN" \
+      ${extra_args[@]+"${extra_args[@]}"} \
+      </dev/null >>"$LOG_FILE" 2>&1 &
+  fi
   echo $! >"$PID_FILE"
   for _ in $(seq 1 240); do
     if url_ready; then echo "inkling2-small-metal ready at ${URL}"; return 0; fi

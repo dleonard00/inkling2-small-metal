@@ -94,6 +94,8 @@ uint64_t mm_cmd_submit_async(MMContext* ctx);
 int mm_cmd_wait_ticket(MMContext* ctx, uint64_t ticket);
 // Pin thread/process to Apple Silicon USER_INTERACTIVE QoS (prevents background/SSH E-core throttling)
 void mm_set_qos_interactive(void);
+// Configure short P-core spin-then-wait duration in ms (0..25, default 0 or env INK_SPIN_MS)
+void mm_set_spin_ms(int spin_ms);
 
 #ifdef __cplusplus
 }

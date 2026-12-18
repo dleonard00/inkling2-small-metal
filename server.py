@@ -229,13 +229,18 @@ class Scheduler:
                 and free_slot != self.prefix_slot
                 and self.prefix_slot not in active
             ):
-                # Save up to (len(pids) - 32) rounded down to 64 so both exact-repeat and tail-question warm queries hit!
-                save_len = ((len(pids) - 32) // 64) * 64
+                # Save len(pids)-32 tokens (skip_unembed via top_k=-2 + ~1ms GPU active-window copy!)
+                # Hits BOTH exact-repeat AND tail-question/multi-turn warm queries with minimal warm TTFT!
+                # Also avoid crossing a MAX_M=4096 chunk boundary by <=256 tokens (saves an entire 366 GB weight pass!).
+                save_len = len(pids) - 32
+                rem_mod = save_len % 4096
+                if save_len > 4096 and 0 < rem_mod <= 256:
+                    save_len -= rem_mod
                 if save_len >= 256:
                     arr_pre = (ctypes.c_uint32 * save_len)(*pids[:save_len])
                     self.engine.lib.ink2_prefill(
                         self.engine.handle, free_slot, arr_pre, save_len,
-                        ctypes.c_float(0.0), ctypes.c_float(1.0), ctypes.c_int(0), ctypes.c_int(obs),
+                        ctypes.c_float(0.0), ctypes.c_float(1.0), ctypes.c_int(-2), ctypes.c_int(obs),
                     )
                     self.engine.lib.ink2_copy_slot(self.engine.handle, free_slot, self.prefix_slot, save_len)
                     self.prefix_tokens = list(pids[:save_len])
@@ -608,7 +613,20 @@ def main():
     p.add_argument("--no-dspark", action="store_true", help="Disable DSpark speculative decoding (pure AR)")
     p.add_argument("--draft-k", type=int, default=int(os.environ.get("DRAFT_K", os.environ.get("INK2_DRAFT_K", "7"))), help="DSpark max draft depth K")
     p.add_argument("--bf16-head", action="store_true", help="Use BF16 draft head instead of Q4_0 draft head")
+    p.add_argument("--max-tree-br", type=int, default=None, help="Override INK_MAX_TREE_BR speculative tree branching factor (0..4)")
+    p.add_argument("--max-tree-b", type=int, default=None, help="Override INK_MAX_TREE_B max tree verify nodes (8..16)")
+    p.add_argument("--c4-max-m", type=int, default=None, help="Override INK_C4_MAX_M concurrent verify batch cap (8..32)")
+    p.add_argument("--tree-penalty-ms", type=float, default=None, help="Override INK_TREE_PENALTY_MS MoE extra-expert penalty (ms)")
     a = p.parse_args()
+
+    if a.max_tree_br is not None:
+        os.environ["INK_MAX_TREE_BR"] = str(a.max_tree_br)
+    if a.max_tree_b is not None:
+        os.environ["INK_MAX_TREE_B"] = str(a.max_tree_b)
+    if a.c4_max_m is not None:
+        os.environ["INK_C4_MAX_M"] = str(a.c4_max_m)
+    if a.tree_penalty_ms is not None:
+        os.environ["INK_TREE_PENALTY_MS"] = str(a.tree_penalty_ms)
 
     app = create_app(a.model_dir, a.metallib, a.dylib, a.model_id,
                      not a.no_dspark, a.draft_k, not a.bf16_head)

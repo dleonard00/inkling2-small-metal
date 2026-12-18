@@ -637,9 +637,26 @@ uint64_t mm_cmd_submit_async(MMContext* ctx) {
     }
 }
 
+static std::atomic<int> g_spin_ms{5};
+
+void mm_set_spin_ms(int spin_ms) {
+    if (spin_ms < 0) spin_ms = 0;
+    if (spin_ms > 25) spin_ms = 25;
+    g_spin_ms.store(spin_ms, std::memory_order_relaxed);
+}
+
 int mm_cmd_wait_ticket(MMContext* ctx, uint64_t ticket) {
     if (!ctx || ticket == 0) return -1;
     if (ctx->event.signaledValue >= ticket) return 0;
+    int spin_ms = g_spin_ms.load(std::memory_order_relaxed);
+    if (spin_ms > 0) {
+        uint64_t deadline = monotonic_ns() + (uint64_t)spin_ms * 1000000ULL;
+        while (ctx->event.signaledValue < ticket) {
+            if (monotonic_ns() >= deadline) break;
+            __builtin_arm_yield();
+        }
+        if (ctx->event.signaledValue >= ticket) return 0;
+    }
     BOOL ok = [ctx->event waitUntilSignaledValue:ticket timeoutMS:60000];
     if (!ok) {
         fprintf(stderr, "[metal] FATAL: GPU wait timeout (60s) waiting for ticket=%llu (signaled=%llu)\n",
@@ -652,6 +669,11 @@ int mm_cmd_wait_ticket(MMContext* ctx, uint64_t ticket) {
 void mm_set_qos_interactive(void) {
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
     setpriority(PRIO_DARWIN_PROCESS, 0, 0);
+    static std::atomic<bool> env_inited{false};
+    if (!env_inited.exchange(true, std::memory_order_relaxed)) {
+        const char* e = getenv("INK_SPIN_MS");
+        if (e && e[0]) mm_set_spin_ms(atoi(e));
+    }
 }
 
 int mm_cmd_submit_and_wait(MMContext* ctx, MMCommitTiming* timing) {

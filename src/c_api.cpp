@@ -26,6 +26,12 @@ void ink2_set_dspark(void* handle, int draft_k, int use_q4_head) {
     eng->use_q4_draft_head = (use_q4_head != 0);
 }
 
+void ink2_set_opt(void* handle, int use_bayes_pruner) {
+    if (!handle) return;
+    auto* eng = static_cast<ink2::Inkling2Engine*>(handle);
+    eng->enable_bayes_pruner = (use_bayes_pruner != 0);
+}
+
 void ink2_reset_slot(void* handle, uint32_t slot) {
     if (!handle) return;
     static_cast<ink2::Inkling2Engine*>(handle)->reset_slot(slot);

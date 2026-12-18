@@ -28,7 +28,8 @@ static constexpr uint32_t HD = 128;
 static constexpr uint32_t D_REL = 16;
 static constexpr uint32_t REL_EXT = 1024;
 static constexpr uint32_t SWA_WIN = 1024;
-static constexpr uint32_t SWA_RING = 5120; // >= MAX_M(4096) + SWA_WIN(1024) -> zero SWA ring overwrite during 4K prefill!
+static constexpr uint32_t SWA_RING = 7168; // >= MAX_M(6144) + SWA_WIN(1024) -> zero SWA ring overwrite during 6K prefill!
+static constexpr uint32_t DSP_CTX_RING = 2048; // >= SWA_WIN(1024) + tail(64) -> zero DSpark ctx ring overwrite on checkpoint prefill!
 static constexpr uint32_t N_EXPERTS = 384;
 static constexpr uint32_t TOP_K = 8;
 static constexpr uint32_t INTER = 2304;
@@ -180,9 +181,9 @@ public:
             return false;
         }
 
-        // Single unified pinned residency arena (~368 GiB < 480 GiB maxWS -> ZERO bank switching!)
-        shared_arena = std::make_unique<ergo::MetalArena>(ctx, 2ull << 30, 2200ull << 20, false, false);
-        weight_arena = std::make_unique<ergo::MetalArena>(ctx, 16ull << 30, 372ull << 30, false, false);
+        // Single unified pinned residency arena (~366 GiB < 480 GiB maxWS -> ZERO bank switching, trimmed tail slabs!)
+        shared_arena = std::make_unique<ergo::MetalArena>(ctx, 1856ull << 20, 1856ull << 20, false, false);
+        weight_arena = std::make_unique<ergo::MetalArena>(ctx, 16ull << 30, 374656ull << 20, false, false);
 
         std::vector<CopyJob> jobs;
         jobs.reserve(4096);
@@ -601,9 +602,11 @@ public:
             }
         }
 
-        fprintf(stderr, "[weights] Loaded %.2f GiB weights (shared=%.2f GiB, banks=%.2f GiB, dspark=%s)\n",
+        fprintf(stderr, "[weights] Loaded %.2f GiB weights (shared=%.2f/%.2f GiB, banks=%.2f/%.2f GiB, dspark=%s)\n",
                 (double)total_bytes / (1024.0 * 1024.0 * 1024.0),
+                (double)shared_arena->total_allocated_bytes() / (1024.0 * 1024.0 * 1024.0),
                 (double)shared_arena->total_slab_bytes() / (1024.0 * 1024.0 * 1024.0),
+                (double)weight_arena->total_allocated_bytes() / (1024.0 * 1024.0 * 1024.0),
                 (double)weight_arena->total_slab_bytes() / (1024.0 * 1024.0 * 1024.0),
                 dspark.loaded ? "ON" : "OFF");
         return true;
