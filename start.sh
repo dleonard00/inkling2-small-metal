@@ -7,7 +7,13 @@ cd "$DIR"
 
 HOST="${HOST:-${INK2_HOST:-0.0.0.0}}"
 PORT="${PORT:-${INK2_PORT:-8116}}"
-MODEL_DIR="${MODEL_DIR:-${INK2_MODEL_DIR:-$HOME/models/thinkingmachines/Inkling-2-Small}}"
+if [[ -n "${MODEL_DIR:-${INK2_MODEL_DIR:-}}" ]]; then
+  MODEL_DIR="${MODEL_DIR:-$INK2_MODEL_DIR}"
+elif [[ -d "$HOME/apps/ai/models/thinking-machines/Inkling-2-Small" ]]; then
+  MODEL_DIR="$HOME/apps/ai/models/thinking-machines/Inkling-2-Small"
+else
+  MODEL_DIR="$HOME/models/thinkingmachines/Inkling-2-Small"
+fi
 MODEL_ID="${MODEL_ID:-${INK2_MODEL_ID:-Inkling-2-Small}}"
 DRAFT_K="${DRAFT_K:-${INK2_DRAFT_K:-7}}"
 NO_DSPARK="${INK2_NO_DSPARK:-0}"
@@ -98,7 +104,7 @@ cmd_start() {
     --model-dir "$MODEL_DIR" \
     --model-id "$MODEL_ID" \
     --draft-k "$DRAFT_K" \
-    "${extra_args[@]}" \
+    ${extra_args[@]+"${extra_args[@]}"} \
     </dev/null >>"$LOG_FILE" 2>&1 &
   echo $! >"$PID_FILE"
   for _ in $(seq 1 240); do

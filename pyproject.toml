@@ -4,9 +4,10 @@ version = "0.1.0"
 description = "Bare-Metal Metal 4.1 + NAX + Block-8 DSpark Inference Engine for Inkling-2-Small on Apple M5 Ultra"
 requires-python = ">=3.12"
 dependencies = [
-    "fastapi",
-    "uvicorn[standard]",
-    "transformers",
-    "tokenizers",
-    "jinja2",
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.34.0",
+    "transformers>=4.50.0",
+    "tokenizers>=0.21.0",
+    "jinja2>=3.1.0",
+    "httpx>=0.28.0",
 ]
