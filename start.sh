@@ -110,15 +110,27 @@ cmd_start() {
       ${extra_args[@]+"${extra_args[@]}"} \
       </dev/null >>"$LOG_FILE" 2>&1 &
   else
-    nohup "$DIR/build/inkling2-http" \
-      --host "$HOST" --port "$PORT" \
-      --model-dir "$MODEL_DIR" \
-      --model-id "$MODEL_ID" \
-      --draft-k "$DRAFT_K" \
-      --repo-dir "$DIR" \
-      --python "$PYTHON_BIN" \
-      ${extra_args[@]+"${extra_args[@]}"} \
-      </dev/null >>"$LOG_FILE" 2>&1 &
+    if [[ "${INK2_CAFFEINATE:-1}" == "1" ]] && command -v caffeinate >/dev/null 2>&1; then
+      nohup caffeinate -dims "$DIR/build/inkling2-http" \
+        --host "$HOST" --port "$PORT" \
+        --model-dir "$MODEL_DIR" \
+        --model-id "$MODEL_ID" \
+        --draft-k "$DRAFT_K" \
+        --repo-dir "$DIR" \
+        --python "$PYTHON_BIN" \
+        ${extra_args[@]+"${extra_args[@]}"} \
+        </dev/null >>"$LOG_FILE" 2>&1 &
+    else
+      nohup "$DIR/build/inkling2-http" \
+        --host "$HOST" --port "$PORT" \
+        --model-dir "$MODEL_DIR" \
+        --model-id "$MODEL_ID" \
+        --draft-k "$DRAFT_K" \
+        --repo-dir "$DIR" \
+        --python "$PYTHON_BIN" \
+        ${extra_args[@]+"${extra_args[@]}"} \
+        </dev/null >>"$LOG_FILE" 2>&1 &
+    fi
   fi
   echo $! >"$PID_FILE"
   for _ in $(seq 1 240); do

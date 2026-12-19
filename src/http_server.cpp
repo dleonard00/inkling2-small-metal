@@ -397,8 +397,8 @@ struct ActiveSlot {
 
 class NativeEngineWorker {
 public:
-    static constexpr uint32_t MAX_ACTIVE = 4;
-    static constexpr uint32_t PREFIX_SLOT = 3;
+    static constexpr uint32_t MAX_ACTIVE = 8;
+    static constexpr uint32_t PREFIX_SLOT = 7;
 
     Inkling2Engine* eng = nullptr;
     bool enable_dspark = true;
@@ -407,6 +407,8 @@ public:
     std::condition_variable pend_cv;
     std::deque<std::shared_ptr<GenRequest>> pending;
     std::atomic<bool> stop_flag{false};
+    std::atomic<uint32_t> open_conns{0};
+    std::atomic<uint32_t> inflight_tok{0};
 
     std::map<uint32_t, ActiveSlot> active;
     std::vector<uint32_t> prefix_tokens;
@@ -414,7 +416,7 @@ public:
 
     // Lock-free atomic stats snapshots for /health
     std::atomic<double> st_total_ms{0.0}, st_bank0_ms{0.0}, st_bank1_ms{0.0}, st_prop_ms{0.0};
-    std::atomic<uint64_t> st_acc{0}, st_prop{0}, st_emitted{0}, st_cycles{0};
+    std::atomic<uint64_t> st_acc{0}, st_prop{0}, st_emitted{0}, st_cycles{0}, st_ng_hits{0}, st_ng_acc{0};
 
     void start(Inkling2Engine* e, bool dspark) {
         eng = e;
@@ -445,6 +447,8 @@ public:
         st_prop.store(eng->stats.draft_proposed, std::memory_order_relaxed);
         st_emitted.store(eng->stats.tokens_emitted, std::memory_order_relaxed);
         st_cycles.store(eng->stats.spec_cycles, std::memory_order_relaxed);
+        st_ng_hits.store(eng->ngram_hits, std::memory_order_relaxed);
+        st_ng_acc.store(eng->ngram_accepted, std::memory_order_relaxed);
     }
 
     bool handle_tokens(ActiveSlot& sl, const uint32_t* toks, int n) {
@@ -504,21 +508,136 @@ public:
 
     void admit_pending() {
         while (active.size() < MAX_ACTIVE) {
-            std::shared_ptr<GenRequest> req;
+            std::vector<std::shared_ptr<GenRequest>> batch;
             {
                 std::unique_lock<std::mutex> lk(pend_mu);
-                if (active.empty()) {
-                    pend_cv.wait_for(lk, std::chrono::milliseconds(20), [&]() {
-                        return !pending.empty() || stop_flag.load();
-                    });
+                if (active.empty() && pending.empty() && !stop_flag.load()) {
+                    // 10 ms P-core spin-then-wait: eliminates OS thread wakeup jitter on c4/c8 & warm bursts!
+                    lk.unlock();
+                    auto spin_t0 = std::chrono::steady_clock::now();
+                    while (!stop_flag.load()) {
+                        {
+                            std::lock_guard<std::mutex> slk(pend_mu);
+                            if (!pending.empty()) break;
+                        }
+                        if (std::chrono::steady_clock::now() - spin_t0 > std::chrono::milliseconds(10)) break;
+                        std::this_thread::yield();
+                    }
+                    lk.lock();
+                    if (pending.empty() && !stop_flag.load()) {
+                        pend_cv.wait_for(lk, std::chrono::milliseconds(20), [&]() {
+                            return !pending.empty() || stop_flag.load();
+                        });
+                    }
                 }
                 if (stop_flag.load()) return;
                 if (pending.empty()) break;
-                req = pending.front();
-                pending.pop_front();
-            }
-            if (req->cancelled.load(std::memory_order_relaxed)) continue;
 
+                // Move 37 R5: Zero-Penalty TokGuard Burst Coalescing (0.00 ms on c1; packs ALL c2..c8 simultaneous bursts into ONE prefill_batch!)
+                uint32_t free_cnt = MAX_ACTIVE - (uint32_t)active.size();
+                uint32_t oc = open_conns.load(std::memory_order_acquire);
+                uint32_t target_bat = std::min(free_cnt, std::max(oc, 1u));
+                if (pending.size() < free_cnt &&
+                    (inflight_tok.load(std::memory_order_acquire) > 0u || (active.empty() && pending.size() < target_bat))) {
+                    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(
+                        inflight_tok.load(std::memory_order_acquire) > 0u ? 28 : 4);
+                    while (!stop_flag.load() && pending.size() < free_cnt) {
+                        uint32_t itok = inflight_tok.load(std::memory_order_acquire);
+                        uint32_t cur_oc = open_conns.load(std::memory_order_acquire);
+                        uint32_t cur_tgt = std::min(free_cnt, std::max(cur_oc, 1u));
+                        if (itok == 0u && pending.size() >= cur_tgt) break;
+                        if (pend_cv.wait_until(lk, deadline) == std::cv_status::timeout) break;
+                    }
+                }
+                if (stop_flag.load()) return;
+
+                uint32_t avail = MAX_ACTIVE - (uint32_t)active.size();
+                uint32_t sum_toks = 0u;
+                while (!pending.empty() && batch.size() < avail) {
+                    auto cand = pending.front();
+                    if (cand->cancelled.load(std::memory_order_relaxed)) {
+                        pending.pop_front();
+                        continue;
+                    }
+                    uint32_t plen = (uint32_t)cand->prompt_ids.size();
+                    if (batch.empty()) {
+                        pending.pop_front();
+                        batch.push_back(std::move(cand));
+                        sum_toks += plen;
+                        if (plen >= 512u) break; // long prompt needs prefix checkpointing -> solo
+                    } else {
+                        if (plen >= 512u || sum_toks + plen > Inkling2Engine::MAX_M) break;
+                        pending.pop_front();
+                        batch.push_back(std::move(cand));
+                        sum_toks += plen;
+                    }
+                }
+            }
+            if (batch.empty()) break;
+
+            if (batch.size() >= 2u) {
+                // Move 37 R5: Multi-Slot Batched Cold Prefill (1x 366 GiB weight read for all concurrent prompts!)
+                uint32_t n_b = (uint32_t)batch.size();
+                uint32_t sids[MAX_ACTIVE] = {};
+                const uint32_t* ptrs[MAX_ACTIVE] = {};
+                uint32_t lens[MAX_ACTIVE] = {};
+                uint32_t cached_arr[MAX_ACTIVE] = {};
+                float temps[MAX_ACTIVE] = {}, topps[MAX_ACTIVE] = {};
+                int topks[MAX_ACTIVE] = {};
+                uint32_t first_toks[MAX_ACTIVE] = {};
+
+                uint32_t reserved_mask = 0u;
+                for (uint32_t r = 0u; r < n_b; ++r) {
+                    uint32_t sid = 0u;
+                    for (uint32_t s = 0u; s < MAX_ACTIVE; ++s) {
+                        if (active.find(s) == active.end() && !(reserved_mask & (1u << s))) {
+                            sid = s;
+                            reserved_mask |= (1u << s);
+                            break;
+                        }
+                    }
+                    sids[r] = sid;
+                    if (sid == PREFIX_SLOT) prefix_tokens.clear();
+                    const auto& pids = batch[r]->prompt_ids;
+                    uint32_t plen = (uint32_t)pids.size();
+                    if (!prefix_tokens.empty() && sid != PREFIX_SLOT &&
+                        plen > (uint32_t)prefix_tokens.size() &&
+                        std::memcmp(pids.data(), prefix_tokens.data(), prefix_tokens.size() * sizeof(uint32_t)) == 0) {
+                        cached_arr[r] = (uint32_t)prefix_tokens.size();
+                        eng->copy_slot_state(PREFIX_SLOT, sid, cached_arr[r]);
+                        ptrs[r] = pids.data() + cached_arr[r];
+                        lens[r] = plen - cached_arr[r];
+                    } else {
+                        eng->reset_slot(sid);
+                        ptrs[r] = pids.data();
+                        lens[r] = plen;
+                    }
+                    temps[r] = batch[r]->temperature;
+                    topps[r] = batch[r]->top_p;
+                    topks[r] = batch[r]->top_k;
+                    if (temps[r] > 0.0f) eng->rng.seed((uint32_t)batch[r]->seed);
+                }
+
+                eng->prefill_batch(sids, ptrs, lens, n_b, temps, topps, topks, enable_dspark, first_toks);
+
+                for (uint32_t r = 0u; r < n_b; ++r) {
+                    ActiveSlot sl;
+                    sl.slot_id = sids[r];
+                    sl.req = batch[r];
+                    sl.prompt_tokens = (uint32_t)batch[r]->prompt_ids.size();
+                    sl.cached_tokens = cached_arr[r];
+                    sl.gen_tokens = 0;
+                    sl.last_tok = first_toks[r];
+                    sl.dspark_ready = enable_dspark;
+                    if (!handle_tokens(sl, &first_toks[r], 1)) {
+                        active[sids[r]] = std::move(sl);
+                    }
+                }
+                sync_stats();
+                continue;
+            }
+
+            auto req = std::move(batch[0]);
             int free_slot = find_free_slot();
             if (free_slot < 0) {
                 std::lock_guard<std::mutex> lk(pend_mu);
@@ -547,7 +666,6 @@ public:
                 eng->reset_slot(sid);
             }
 
-            // Determine whether to checkpoint prefix state inside the SAME prefill pass (zero extra weight pass!)
             uint32_t save_len = 0;
             if (cached == 0u && plen >= 512u && sid != PREFIX_SLOT && active.find(PREFIX_SLOT) == active.end()) {
                 save_len = plen - 32u;
@@ -573,7 +691,6 @@ public:
             sl.last_tok = first_tok;
             sl.dspark_ready = enable_dspark;
 
-            // Emit first token to HTTP SSE stream IMMEDIATELY BEFORE deferred GPU prefix snapshot!
             bool done_now = handle_tokens(sl, &first_tok, 1);
 
             if (save_len > 0u) {
@@ -847,14 +964,18 @@ static std::string make_health_json(ServerCtx* sc) {
     double pr_ms  = sc->worker->st_prop_ms.load(std::memory_order_relaxed);
     uint64_t acc  = sc->worker->st_acc.load(std::memory_order_relaxed);
     uint64_t prop = sc->worker->st_prop.load(std::memory_order_relaxed);
+    uint64_t ngh  = sc->worker->st_ng_hits.load(std::memory_order_relaxed);
+    uint64_t nga  = sc->worker->st_ng_acc.load(std::memory_order_relaxed);
     double pct    = prop ? (100.0 * (double)acc / (double)prop) : 0.0;
-    char buf[640];
+    char buf[768];
     snprintf(buf, sizeof(buf),
-        "{\"status\":\"ok\",\"model\":\"%s\",\"engine\":\"inkling2-small-metal\",\"dspark\":%s,"
+        "{\"status\":\"ok\",\"model\":\"%s\",\"engine\":\"inkling2-small-metal\",\"dspark\":%s,\"max_slots\":%u,"
         "\"stats\":{\"total_ms\":%.2f,\"bank0_ms\":%.2f,\"bank1_ms\":%.2f,"
-        "\"dspark_prop_ms\":%.2f,\"draft_accepted\":%llu,\"draft_proposed\":%llu,\"accept_pct\":%.2f}}",
-        json_escape(sc->model_id).c_str(), sc->enable_dspark ? "true" : "false",
-        tot_ms, b0_ms, b1_ms, pr_ms, (unsigned long long)acc, (unsigned long long)prop, pct);
+        "\"dspark_prop_ms\":%.2f,\"draft_accepted\":%llu,\"draft_proposed\":%llu,\"accept_pct\":%.2f,"
+        "\"ngram_hits\":%llu,\"ngram_accepted\":%llu}}",
+        json_escape(sc->model_id).c_str(), sc->enable_dspark ? "true" : "false", NativeEngineWorker::MAX_ACTIVE,
+        tot_ms, b0_ms, b1_ms, pr_ms, (unsigned long long)acc, (unsigned long long)prop, pct,
+        (unsigned long long)ngh, (unsigned long long)nga);
     return std::string(buf);
 }
 
@@ -927,8 +1048,24 @@ static std::string format_tool_calls_json(const std::vector<std::string>& raw_ca
     return out;
 }
 
+struct TokGuard {
+    NativeEngineWorker* w;
+    explicit TokGuard(NativeEngineWorker* wk) : w(wk) {
+        w->inflight_tok.fetch_add(1u, std::memory_order_acq_rel);
+    }
+    ~TokGuard() {
+        if (w->inflight_tok.fetch_sub(1u, std::memory_order_acq_rel) == 1u) {
+            w->pend_cv.notify_one();
+        }
+    }
+};
+
 static bool handle_openai_chat(int fd, ServerCtx* sc, const HttpRequest& req) {
-    ParsedPrompt pp = sc->tok_client->parse_and_tokenize(req.body, "openai");
+    ParsedPrompt pp;
+    {
+        TokGuard tg(sc->worker);
+        pp = sc->tok_client->parse_and_tokenize(req.body, "openai");
+    }
     if (!pp.ok) {
         return send_http_json(fd, 400, "Bad Request", "{\"error\":\"" + json_escape(pp.error) + "\"}", req.keep_alive);
     }
@@ -1088,7 +1225,11 @@ static bool handle_openai_chat(int fd, ServerCtx* sc, const HttpRequest& req) {
 }
 
 static bool handle_openai_completions(int fd, ServerCtx* sc, const HttpRequest& req) {
-    ParsedPrompt pp = sc->tok_client->parse_and_tokenize(req.body, "completions");
+    ParsedPrompt pp;
+    {
+        TokGuard tg(sc->worker);
+        pp = sc->tok_client->parse_and_tokenize(req.body, "completions");
+    }
     if (!pp.ok) {
         return send_http_json(fd, 400, "Bad Request", "{\"error\":\"" + json_escape(pp.error) + "\"}", req.keep_alive);
     }
@@ -1144,6 +1285,13 @@ static bool handle_openai_completions(int fd, ServerCtx* sc, const HttpRequest& 
                 if (hit_stop) { finish_reason = "stop"; break; }
             } else {
                 finish_reason = ev.finish_length ? "length" : "stop";
+                std::string tail_d = detok.flush();
+                if (!tail_d.empty()) {
+                    std::string f = "data: {\"id\":\"" + req_id + "\",\"object\":\"text_completion\",\"created\":" +
+                        std::to_string(created) + ",\"model\":\"" + esc_model + "\",\"choices\":[{\"index\":0,\"text\":\"" +
+                        json_escape(tail_d) + "\",\"finish_reason\":null}]}\n\n";
+                    if (!send_chunk(fd, f)) return false;
+                }
                 break;
             }
         }
@@ -1190,7 +1338,11 @@ static bool handle_openai_completions(int fd, ServerCtx* sc, const HttpRequest& 
 }
 
 static bool handle_anthropic_messages(int fd, ServerCtx* sc, const HttpRequest& req) {
-    ParsedPrompt pp = sc->tok_client->parse_and_tokenize(req.body, "anthropic");
+    ParsedPrompt pp;
+    {
+        TokGuard tg(sc->worker);
+        pp = sc->tok_client->parse_and_tokenize(req.body, "anthropic");
+    }
     if (!pp.ok) {
         return send_http_json(fd, 400, "Bad Request", "{\"error\":\"" + json_escape(pp.error) + "\"}", req.keep_alive);
     }
@@ -1329,6 +1481,14 @@ static bool handle_anthropic_messages(int fd, ServerCtx* sc, const HttpRequest& 
 }
 
 static void handle_client(int fd, ServerCtx* sc) {
+    sc->worker->open_conns.fetch_add(1u, std::memory_order_acq_rel);
+    struct ConnGuard {
+        NativeEngineWorker* w;
+        ~ConnGuard() {
+            w->open_conns.fetch_sub(1u, std::memory_order_acq_rel);
+            w->pend_cv.notify_one();
+        }
+    } cg{sc->worker};
     int one = 1;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
     std::string rbuf;

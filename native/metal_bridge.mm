@@ -79,6 +79,7 @@ struct MMContext {
     id<MTL4ArgumentTable> ka_at;
     id<MTLBuffer> ka_buf;
     uint64_t ka_counter;
+    id<NSObject> activity;
 };
 
 static void* residency_keepalive_main(void* arg) {
@@ -214,6 +215,9 @@ MMContext* mm_init(const char* metallib_path) {
         ctx->ka_at = nil;
         ctx->ka_buf = nil;
         ctx->ka_counter = 0;
+        ctx->activity = [[NSProcessInfo processInfo]
+            beginActivityWithOptions:(NSActivityUserInitiated | NSActivityLatencyCritical | NSActivityIdleSystemSleepDisabled)
+                              reason:@"Inkling-2-Small Metal 4.1 LLM Inference"];
         {
             NSString* ka_src = @"#include <metal_stdlib>\nusing namespace metal;\nkernel void mm_ka_noop(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { if (tid == 0) out[0] += 1u; }\n";
             NSError* ka_err = nil;
@@ -301,6 +305,10 @@ void mm_destroy(MMContext* ctx) {
             ctx->const_buf->buf = nil;
             delete ctx->const_buf;
             ctx->const_buf = nullptr;
+        }
+        if (ctx->activity) {
+            [[NSProcessInfo processInfo] endActivity:ctx->activity];
+            ctx->activity = nil;
         }
         ctx->queue = nil;
         ctx->residency = nil;
